@@ -63,6 +63,19 @@ const std::map<std::string, std::vector<Method>>& method_options() {
     return m;
 }
 
+// Options that only ./verify accepts
+const std::vector<std::string>& verify_options() {
+    static const std::vector<std::string> v = {"-C", "-rho", "-tau", "-T", "-p", "-adaptive"};
+    return v;
+}
+
+bool is_verify_option(const std::string& s) {
+    for(const auto& o : verify_options()) {
+        if(o == s) return true;
+    }
+    return false;
+}
+
 bool is_shared(const std::string& s) {
     for(const auto& o : shared_options()){
         if(o == s) return true;
@@ -70,16 +83,17 @@ bool is_shared(const std::string& s) {
     return false;
 }
 
-bool takes_value(const std::string& s) { 
-    return is_shared(s) || method_options().count(s) != 0;
+bool takes_value(const std::string& s, Program program) {
+    return is_shared(s) || method_options().count(s) != 0 ||
+           (program == Program::Verify && is_verify_option(s));
 }
 
 bool is_help(const std::string& s) {
     return s == "-h" || s == "-help" || s == "--help";
 }
 
-bool is_option_name(const std::string& s) {
-    return takes_value(s) || method_flags().count(s) != 0 || is_help(s);
+bool is_option_name(const std::string& s, Program program) {
+    return takes_value(s, program) || method_flags().count(s) != 0 || is_help(s);
 }
 
 std::string join(const std::vector<std::string>& v) {
@@ -130,6 +144,19 @@ double parse_positive_double(const std::string& flag, const std::string& value) 
     return x;
 }
 
+// A finite double strictly between 0 and 1
+double parse_open_unit(const std::string& flag, const std::string& value) {
+    const double x = parse_positive_double(flag, value);
+    if(!(x < 1.0)) throw ArgsError(flag + ": must be less than 1, got " + value);
+    return x;
+}
+
+bool parse_bool01(const std::string& flag, const std::string& value) {
+    if(value == "0") return false;
+    if(value == "1") return true;
+    throw ArgsError(flag + ": expected 0 or 1, got '" + value + "'");
+}
+
 Split parse_set(const std::string& value) {
     if (value == "validation") return Split::Validation;
     if (value == "test") return Split::Test;
@@ -149,31 +176,44 @@ const char* method_name(Method m) {
     return "?";
 }
 
-std::string usage(const std::string& program) {
-    return "usage: " + program +
+std::string usage(const std::string& program, Program which) {
+    const bool verify = which == Program::Verify;
+    const std::string kclusters = verify ? "-kclusters <int>" : "[-kclusters ceil(sqrt(n))]";
+    std::string text = "usage: " + program +
            " -hp <dir> -mir <dir> -split <file> -vocab <K> -D <int>\n"
-           "       -set <validation|test> -o <file> [-S <int>] [-seed <int>] <method>\n"
-           "\n"
+           "       -set <validation|test> -o <file> [-S <int>] [-seed <int>] <method>\n";
+    if(verify) {
+        text += "       [-C 50] [-rho 0.8] [-tau 3] [-T 2000] [-p 0.99] [-adaptive 1]\n";
+    }
+    text += "\n"
            "shared defaults: -S 500, -seed 1 (the others are required)\n"
            "\n"
-           "methods (exactly one; their options are optional):\n"
+           "methods (exactly one):\n"
            "  -exact\n"
            "  -lsh        [-k 4] [-L 5] [-w 0.05]\n"
            "  -hypercube  [-kproj 10] [-w 0.05] [-M 500] [-probes 10]\n"
-           "  -ivfflat    [-kclusters ceil(sqrt(n))] [-nprobe 5]\n"
-           "  -ivfpq      [-kclusters ceil(sqrt(n))] [-nprobe 5] [-M 16] [-nbits 8]\n";
+           "  -ivfflat    " + kclusters + " [-nprobe 5]\n"
+           "  -ivfpq      " + kclusters + " [-nprobe 5] [-M 16] [-nbits 8]\n";
+    if(verify) {
+        text += "\n"
+                "verification: -C candidates (>= 10), -rho Lowe ratio in (0,1), -tau inlier\n"
+                "threshold in pixels, -T maximum RANSAC trials, -p desired probability in (0,1),\n"
+                "-adaptive 0|1 adaptive trial limit\n";
+    }
+    return text;
 }
 
-Args parse_args(int argc, const char* const* argv) {
+Args parse_args(int argc, const char* const* argv, Program program) {
     std::vector<std::string> tokens;
     for(int i = 1; i < argc; ++i) {
         tokens.emplace_back(argv[i]);
     }
-    return parse_args(tokens);
+    return parse_args(tokens, program);
 }
 
-Args parse_args(const std::vector<std::string>& tokens) {
+Args parse_args(const std::vector<std::string>& tokens, Program program) {
     Args args;
+    args.program = program;
 
     // 1. Split the tokens into the method flag and (option, value) pairs
     std::optional<Method> method;
@@ -192,10 +232,10 @@ Args parse_args(const std::vector<std::string>& tokens) {
             method = it->second;
             continue;
         }
-        if(takes_value(t)) {
+        if(takes_value(t, program)) {
             if (i + 1 >= tokens.size()) throw ArgsError(t + ": missing value");
             const std::string& v = tokens[i + 1];
-            if (is_option_name(v)) throw ArgsError(t + ": missing value (next is the option " + v + ")");
+            if (is_option_name(v, program)) throw ArgsError(t + ": missing value (next is the option " + v + ")");
             if (values.count(t)) throw ArgsError(t + " given twice");
             values[t] = v;
             ++i;
@@ -220,7 +260,7 @@ Args parse_args(const std::vector<std::string>& tokens) {
     }
 
     for(const auto& [flag, value] : values) {
-        if(is_shared(flag)) continue;
+        if(is_shared(flag) || is_verify_option(flag)) continue;
         const auto& owners = method_options().at(flag);
         bool ok = false;
         std::vector<std::string> names;
@@ -281,6 +321,19 @@ Args parse_args(const std::vector<std::string>& tokens) {
                 throw ArgsError("-ivfpq: -vocab " + std::to_string(args.K) + " is not divisible by -M " +
                                 std::to_string(args.ivfpq.M));
             break;
+    }
+
+    if(program == Program::Verify) {
+        const bool ivf = args.method == Method::IVFFlat || args.method == Method::IVFPQ;
+        if(ivf && !get("-kclusters")) {
+            throw ArgsError(std::string("-kclusters is required for ") + method_flag(args.method) + " (no default in ./verify)");
+        }
+        if(const auto* v = get("-C")) args.verify.C = parse_size("-C", *v, 10);
+        if(const auto* v = get("-rho")) args.verify.rho = parse_open_unit("-rho", *v);
+        if(const auto* v = get("-tau")) args.verify.tau = parse_positive_double("-tau", *v);
+        if(const auto* v = get("-T")) args.verify.T = parse_int("-T", *v, 1);
+        if(const auto* v = get("-p")) args.verify.p = parse_open_unit("-p", *v);
+        if(const auto* v = get("-adaptive")) args.verify.adaptive = parse_bool01("-adaptive", *v);
     }
 
     args.lsh.seed = args.seed;
