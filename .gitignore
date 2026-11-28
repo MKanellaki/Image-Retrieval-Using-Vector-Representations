@@ -71,6 +71,8 @@ hpatches-sequences-release
 mirflickr
 search
 search_debug
+verify
+verify_debug
 out.txt
 output.txt
 results/runs

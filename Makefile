@@ -1,14 +1,15 @@
 # Makefile for the image search assignment
 #
-#   make            build the main program (needs src/main.cpp)
+#   make            build both programs: search (src/main.cpp) and verify (src/verify_main.cpp)
 #   make test       build and run every tests/test_*.cpp with sanitizers
-#   make debug      build the main program with -g and sanitizers
+#   make debug      build both programs with -g and sanitizers (search_debug, verify_debug)
 #   make clean      remove all build output
 #
 # Layout: include/ (headers), src/ (sources), tests/ (test_*.cpp, each with its own main)
 
 CXX      ?= g++
 TARGET   ?= search
+VERIFY   ?= verify
 BUILD    ?= build
 MODE     ?= -O2
 
@@ -27,7 +28,8 @@ LDLIBS   = $(OPENCV_LIBS)
 
 SRCS      := $(wildcard src/*.cpp)
 OBJS      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRCS))
-LIB_OBJS  := $(filter-out $(BUILD)/main.o,$(OBJS))
+MAIN_OBJS := $(BUILD)/main.o $(BUILD)/verify_main.o
+LIB_OBJS  := $(filter-out $(MAIN_OBJS),$(OBJS))
 TESTS     := $(wildcard tests/test_*.cpp)
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD)/tests/%,$(TESTS))
 
@@ -35,9 +37,12 @@ SANITIZE  ?= -g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer
 
 .PHONY: all test run-tests test-homography debug clean
 
-all: $(TARGET)
+all: $(TARGET) $(VERIFY)
 
-$(TARGET): $(OBJS)
+$(TARGET): $(LIB_OBJS) $(BUILD)/main.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+
+$(VERIFY): $(LIB_OBJS) $(BUILD)/verify_main.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
 
 $(BUILD)/%.o: src/%.cpp
@@ -49,7 +54,7 @@ $(BUILD)/tests/test_homography: tests/test_homography.cpp $(BUILD)/homography.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/homography.o -o $@
 
-# Each test links against every source file except main.cpp.
+# Each test links against every source file except the two mains.
 $(BUILD)/tests/%: tests/%.cpp $(LIB_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< $(LIB_OBJS) -o $@ $(LDLIBS)
@@ -67,9 +72,9 @@ run-tests: $(TEST_BINS)
 	@echo "All tests passed."
 
 debug:
-	$(MAKE) BUILD=build/debug TARGET=search_debug MODE="$(SANITIZE)" search_debug
+	$(MAKE) BUILD=build/debug TARGET=search_debug VERIFY=verify_debug MODE="$(SANITIZE)" search_debug verify_debug
 
 clean:
-	rm -rf build $(TARGET) search_debug
+	rm -rf build $(TARGET) $(VERIFY) search_debug verify_debug
 
 -include $(OBJS:.o=.d)
