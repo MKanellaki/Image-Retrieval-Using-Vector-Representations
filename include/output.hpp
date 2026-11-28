@@ -60,4 +60,7 @@ Summary write_output_file(const std::string& path, const std::string& method,
                           const std::vector<QueryResult>& results,
                           const std::vector<ImageRef>& db);
 
+// Writes `text` to `path + ".tmp"` and renames it over `path` (used by both results writers)
+// Throws std::runtime_error on an I/O failure; the temp file is removed and `path` keeps its old contents
+void write_file_atomically(const std::string& path, const std::string& text);
 }  // namespace image_search
