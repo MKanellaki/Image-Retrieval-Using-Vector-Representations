@@ -1,10 +1,10 @@
-# Image search with vector representations
+# Image search with geometric verification
 
-The program turns every image into a K-dimensional normalised histogram of visual words (SIFT + k-means bag of words) and then searches for the most similar images with five methods:
-**Exact**, **LSH**, **Hypercube**, **IVFFlat** and **IVFPQ**, all under the Euclidean distance.
-Queries are the first image of each HPatches sequence; the database holds the other five images of every sequence of the chosen split plus the first `D` MIRFlickr images as distractors.
+This is an expansion of Part 1: Image search with vector representations. Part 2 adds a second program, `./verify`, on top of the retrieval of Part 1 (`./search`). For every query, `./verify` takes the Top-C candidates of one of the five search methods (**Exact**, **LSH**, **Hypercube**, **IVFFlat**, **IVFPQ**), matches the SIFT descriptors of the query against every candidate with Lowe's ratio test, estimates a homography with **RANSAC** (normalised DLT), and **reranks** the candidates by the number of inliers. It also measures how accurate the estimated homographies are against the HPatches ground truth `H_1_j`.
 
-Authors: 
+OpenCV is used only to read images and run SIFT, and Eigen only for the SVD and the descriptor matrix product.
+
+Authors:
 * ΚΑΝΕΛΛΑΚΗ ΜΑΡΙΑ 1115202300060
 * ΒΟΪΣΤΡΙΚΟΒ ΝΙΚΗΤΑ 1115202300019
 
@@ -13,428 +13,356 @@ Authors:
 ## 1. Requirements
 
 * Linux, `g++` with C++20 support, `make`
-* OpenCV 4 with the `features2d` module (SIFT) and `pkg-config` able to find it (`pkg-config --cflags opencv4`)
+* OpenCV 4 with the `features2d` module (SIFT), found by `pkg-config --cflags opencv4`
+* Eigen 3: found by `pkg-config eigen3`, or in `/usr/include/eigen3`, or in `3rdparty/include`
 * Data (not part of the repository):
-  * HPatches: a directory with one sub-directory per sequence, containing `1.ppm … 6.ppm`
+  * HPatches: one sub-directory per sequence with `1.ppm … 6.ppm` **and the ground-truth files `H_1_2 … H_1_6`**
   * MIRFlickr-25K: a directory containing `im<number>.jpg`
-* Memory: SIFT on the largest HPatches images (3088 × 2056) needs about 1.5 GB per worker thread. The program uses 4 threads (section 7), so have at least ~8 GB of free RAM for the first run.
-* Disk: about 26 MB per vector cache file (`K = 256`).
-* Time: the first run with a new `-vocab`, `-S` or `-seed` builds the vectors (8–15 minutes on our machine). Every later run loads the cache in a few seconds.
+* Memory: SIFT on the largest HPatches images needs about 1.5 GB per worker thread. Feature extraction uses 4 threads, so have ~8 GB free for the first run.
+* Disk: the BoVW vector cache of Part 1 (~26 MB) plus the SIFT feature store (`cache/features/`, about 0.2 MB per image: ~670 MB for the ~3,200 images verified during tuning).
+* Time: the first `./verify` run on a new set of candidates extracts their SIFT features (minutes), later runs only load them. Verification itself takes about 3-6 s per query at C = 50 (section 9).
 
 ## 2. Build
 
 ```
-make            # builds ./search
+make            # builds ./search and ./verify
 make test       # builds and runs every tests/test_*.cpp with AddressSanitizer + UBSan
-make debug      # ./search_debug with -g and sanitizers
+make debug      # ./search_debug and ./verify_debug with -g and sanitizers
 make clean
 ```
 
-Warnings are enabled (`-Wall -Wextra -Wpedantic`); the build is warning-free. OpenCV headers are included with `-isystem` so that their own warnings do not appear.
+Warnings are enabled (`-Wall -Wextra -Wpedantic`), the build is warning-free. OpenCV and Eigen headers are included with `-isystem`.
+
+`matching.cpp` is compiled with `-march=native` in the optimised build, so the descriptor matrix product can use AVX2/FMA. This makes matching 2.3-2.5× faster and does not change any result (section 8.2). It is still single-threaded.
 
 ## 3. Run
 
 ```
-./search -hp <hpatches_dir> -mir <mirflickr_dir> -split <split_file> \
+./verify -hp <hpatches_dir> -mir <mirflickr_dir> -split <split_file> \
          -vocab <K> -D <int> -set <validation|test> -o <output_file> \
          [-S <int>] [-seed <int>] \
-         <method> [method options]
+         <method> [method options] \
+         [-C <int>] [-rho <double>] [-tau <double>] [-T <int>] [-p <double>] [-adaptive 0|1]
 ```
 
-Example:
+Example (the values chosen in section 9):
 
 ```
-./search -hp hpatches -mir mirflickr -split split.txt -vocab 256 -S 500 -D 10000 \
-         -set validation -o output.txt -ivfflat -kclusters 100 -nprobe 10 -seed 1
+./verify -hp hpatches-sequences-release -mir mirflickr -split split.txt -vocab 256 -D 25000 \
+         -set test -o verify_out.txt -ivfflat -kclusters 1000 -nprobe 20 \
+         -C 50 -rho 0.7 -tau 10 -T 2000 -adaptive 1 -p 0.99 -seed 1
 ```
 
-In our setup the data folders are `hpatches-sequences-release/` and `mirflickr/` in the repository root, so the command uses `-hp hpatches-sequences-release -mir mirflickr`.
+**Run the program from the repository root.** Both caches (`cache/bow_….bin` and `cache/features/`) are relative to the current directory.
 
-Options can be given in any order. Exactly one method flag is required, an option that does not belong to the chosen method is rejected, and an option may be given only once. Any mistake prints a one-line message and the usage text and exits with status 2. `-h` / `-help` / `--help` prints the usage. Other errors (e.g. a missing image folder) print a message and exit with status 1.
+The shared options, the method options and the error handling are exactly those of `./search` (Part1.md, sections 3.1-3.2), with one difference: for `-ivfflat` and `-ivfpq`, `-kclusters` has no default in `./verify` and must be given. An option that does not belong to the program (e.g. `-C` for `./search`) is rejected with exit status 2.
 
-**Run the program from the repository root.** The vector cache is stored in `./cache/` relative to the current directory (see section 7); running from another directory silently starts a new, long vector build.
-
-### 3.1 Shared parameters
+### 3.1 Verification parameters (all optional)
 
 | Option | Meaning | Default |
 |---|---|---|
-| `-hp <dir>` | HPatches directory | required |
-| `-mir <dir>` | MIRFlickr directory | required |
-| `-split <file>` | training / validation / test split | required |
-| `-vocab <K>` | number of k-means centres = length of every image vector (at least 1) | required |
-| `-S <int>` | max. SIFT descriptors sampled per training image for the k-means (at least 1) | 500 |
-| `-D <int>` | number of MIRFlickr images in the database (0 … 25000, see the note below) | required |
-| `-set <validation\|test>` | which query set (and which HPatches images form the database) | required |
-| `-o <file>` | output file | required |
-| `-seed <int>` | seed of every pseudo-random choice (0 … 2³² − 1) | 1 |
+| `-C <int>` | candidates per query taken from the search method and verified (at least 10) | 50 |
+| `-rho <double>` | Lowe ratio: a match is kept if `d1 < rho · d2`, in (0, 1) | 0.8 |
+| `-tau <double>` | inlier threshold on the reprojection error, pixels (greater than 0) | 3 |
+| `-T <int>` | maximum number of RANSAC trials (at least 1) | 2000 |
+| `-p <double>` | desired probability of at least one all-inlier sample, in (0, 1) | 0.99 |
+| `-adaptive 0\|1` | 1: shrink the trial limit from the best inlier ratio so far (section 8.3) | 1 |
 
-**Note on `-D 25000`.** In the MIRFlickr25K used during development only 24,985 of the 25,000 MIRFlickr images have at least one SIFT descriptor; the other 15 cannot be turned into a vector (section 8.1). A larger `D` is accepted, but the program then uses `D = 24985` and prints a warning on stderr, so the largest database has 115 + 24,985 = 25,100 images.
+The defaults are the values of the assignment. The values we chose on validation are in section 9.2.
 
-### 3.2 Method parameters (all optional)
+### 3.2 Scripts
 
-| Method | Option | Meaning | Default |
-|---|---|---|---|
-| `-exact` | — | brute force, no parameters | |
-| `-lsh` | `-k <int>` | hash functions `h_i` per `g` (at least 1) | 4 |
-| | `-L <int>` | number of hash tables (at least 1) | 5 |
-| | `-w <double>` | window width on the projection line (greater than 0) | 0.05 |
-| `-hypercube` | `-kproj <int>` | dimension `d'` of the hypercube (1 … 24) | 10 |
-| | `-w <double>` | window width (greater than 0) | 0.05 |
-| | `-M <int>` | max. candidate points examined (at least 1) | 500 |
-| | `-probes <int>` | max. hypercube vertices examined (at least 1) | 10 |
-| `-ivfflat` | `-kclusters <int>` | number of clusters (1 … n) | ⌈√n⌉ |
-| | `-nprobe <int>` | clusters examined per query (at least 1; more than `kclusters` scans every list) | 5 |
-| `-ivfpq` | `-kclusters <int>` | number of coarse clusters (1 … n) | ⌈√n⌉ |
-| | `-nprobe <int>` | coarse clusters examined per query (at least 1) | 5 |
-| | `-M <int>` | sub-vectors of the product quantiser; `K` must be divisible by `M` | 16 |
-| | `-nbits <int>` | each sub-space gets `2^nbits` centroids (1 … 16) | 8 |
+Two scripts run the experiments of section 9 (after `make`, from the repository root, with the data folders `hpatches-sequences-release` and `mirflickr`).
 
-`n` is the database size (115 + D). A `-kclusters` larger than `n` is an error (exit status 2). `-M` means different things for `-hypercube` and `-ivfpq`, so it is only accepted for those two methods. `-seed` is also used as the seed of the LSH / Hypercube / IVF indexes.
-
-### 3.3 Parameter tuning scripts
-
-Two scripts run the experiments of section 9. Run them from the repository root after `make`; they call `./search` with the data folders `hpatches-sequences-release` and `mirflickr`.
-
-**`scripts/tune.sh <method> "<params>" ["<params>" ...]`** runs `./search` once per parameter string and appends one row per run to a CSV file: method, parameters, set, D, Recall@5, Recall@10, mAP@10, average query time (ms), number of queries with fewer than 10 results, and wall time of the whole run (s, mostly loading the cache and building the index; it is *not* the query time). The output file and the stderr log of every run (with the illumination / viewpoint summaries) are kept in `results/runs/<method>_<params>_<set>_D<D>.{txt,log}`.
+**`scripts/tune_verify.sh <method> "<method params>" "<verify params>" ["<verify params>" ...]`** runs `./verify` once per verification parameter string and appends three rows per run (all / illumination / viewpoint) to a CSV file: method, parameters, set, D, category, R@5 / R@10 / mAP@10 before reranking, after reranking by matches and after reranking by inliers, relevant pairs in Top-C, valid / accurate (1, 3, 5 px) homography rates, mean corner error, candidate / verification / total time per query (ms), queries with fewer than C candidates, and wall time of the whole run (s). The output file and the stderr log of every run are kept in `results/runs_verify/`.
 
 ```
-scripts/tune.sh lsh "-k 4 -L 5 -w 0.05" "-k 4 -L 10 -w 0.1"
-SET=test D=10000 OUT=results/extra.csv scripts/tune.sh ivfflat "-kclusters 159 -nprobe 10"
+scripts/tune_verify.sh exact "" "-C 50 -rho 0.8" "-C 50 -rho 0.7"
+SET=test D=10000 OUT=results/extra.csv scripts/tune_verify.sh ivfflat "-kclusters 1000 -nprobe 20" "-C 20"
 ```
 
-`SET` (default `validation`), `D` (default `25000`), `VOCAB` (default `256`) and `OUT` (default `results/tuning.csv`) can be overridden. Shared options can also go in the parameter string, e.g. `scripts/tune.sh exact "-S 300"`, but a new `-vocab`, `-S` or `-seed` first builds a new vector cache (section 1: time and memory).
+`SET` (default `validation`), `D` (25000), `VOCAB` (256), `OUT` (`results/verify_tuning.csv`) and `RUNS` (`results/runs_verify`) can be overridden.
 
-**`scripts/experiments.sh <phase>`** contains every run of the study and calls `tune.sh` for it. The chosen parameters are set in the `*_BEST` variables at the top of the script.
+**`scripts/experiments_verify.sh <phase>`** contains every run of the study. The retrieval parameters are the ones chosen in Part 1 and are not re-tuned. The chosen verification parameters are the `*_BEST` variables at the top.
 
 | Phase | What it runs | Results |
 |---|---|---|
-| `exact` | Exact Search, validation, D = 25000 | `results/tune_exact.csv` |
-| `lsh`, `hypercube`, `ivfflat`, `ivfpq` | the tuning grid of that method, validation, D = 25000 | `results/tune_<method>.csv` |
-| `repeat` | the five chosen settings, three times in a row, validation | `results/repeat.csv` |
-| `test` | the five chosen settings once on the test set, D = 1000, 5000, 10000, 25000 | `results/test.csv` |
+| `rho` | ρ ∈ {0.6, 0.7, 0.75, 0.8, 0.85, 0.9}, Exact, C = 50, validation, D = 25000 | `results/verify_rho.csv` |
+| `tau` | τ ∈ {1, 2, 3, 4, 6, 8} (10 and 12 were added by hand) with the chosen ρ | `results/verify_tau.csv` |
+| `trials` | T ∈ {50, 200, 500, 2000, 5000} × adaptive {0, 1} with the chosen ρ, τ | `results/verify_trials.csv` |
+| `C` | C ∈ {20, 50, 100} × the five methods, validation | `results/verify_C.csv` |
+| `test` | chosen values, five methods, test set, D = 1000, 5000, 10000, 25000 | `results/verify_test.csv` |
+| `test_C` | the other two values of C on test, D = 25000 | `results/verify_test_C.csv` |
 
-The order we used: `exact`, then one tuning phase per method. After each phase we chose a setting from its CSV and wrote it into the script; the IVFPQ grid reuses the chosen IVFFlat `kclusters` / `nprobe`. `repeat` and `test` come last. A few runs outside the grids (beyond its edges) were added to the same CSV files with `OUT=results/tune_<method>.csv scripts/tune.sh ...`.
+The phases were run in this order. After each tuning phase the chosen value was written into the script before the next one.
 
 ## 4. Output
-
-The output file has the format:
 
 ```
 <METHOD NAME>
 Query: <sequence_id>
-Rank-1: <image_id>
+Candidates: <int>
+Before-Rank-1: <image_id>
 ...
-Rank-10: <image_id>
-Recall@5: <double>
-Recall@10: <double>
-AP@10: <double>
+Before-Rank-10: <image_id>
+After-Rank-1: <image_id>
+After-Inliers-1: <int>
+After-MedianError-1: <double|NA>
+...                                   (k = 1 … 10)
+Before-Recall@5: <double>
+Before-Recall@10: <double>
+Before-AP@10: <double>
+After-Recall@5: <double>
+After-Recall@10: <double>
+After-AP@10: <double>
 ... (one block per query)
-Mean Recall@5: <double>
-Mean Recall@10: <double>
-mAP@10: <double>
-Average query time: <double>      (milliseconds)
+MeanBeforeRecall@5: <double>
+MeanBeforeRecall@10: <double>
+MeanBeforeMAP@10: <double>
+MeanAfterRecall@5: <double>
+MeanAfterRecall@10: <double>
+MeanAfterMAP@10: <double>
+AverageCandidateTimeMs: <double>
+AverageVerificationTimeMs: <double>
+AverageTotalTimeMs: <double>
+ValidHomographyRate: <double>
+AccurateHomographyRate5px: <double>
+MeanCornerErrorPx: <double|NA>
 ```
 
-`image_id` is `<sequence>/<number>` for HPatches (e.g. `v_bird/2`) and the file name for MIRFlickr (e.g. `im123.jpg`). Numbers are printed with 6 decimals.
+* `Candidates` is the number of candidates the method returned (C, or fewer for LSH / Hypercube). Missing positions are written as `-` with 0 inliers and median `NA`, and count as non-relevant.
+* `After-MedianError-k` is the median reprojection error of the final inliers, in pixels, `NA` when RANSAC found no homography for that candidate. Numbers have 6 decimals.
+* `AverageCandidateTimeMs`: the `query()` call of the search method for C results. `AverageVerificationTimeMs`: SIFT matching + RANSAC + reranking of the C candidates. Reading the stored features from disk and the evaluation against the ground truth are not timed. `AverageTotalTimeMs` is the sum.
+* The file is written atomically (`<file>.tmp`, then renamed).
+* **On stderr, not in the file:** progress per query and, for *all*, *illumination* and *viewpoint* queries, the before / matches / after metrics and the homography statistics (relevant pairs in Top-C, valid rate, accurate rate at 1, 3 and 5 px, mean corner error, times, queries with fewer than C candidates). These per-category numbers are the ones used in the study.
 
-* If a method returns fewer than 10 results, the missing `Rank-k` lines are still written, with `-` as the image id, so every block has the same length. Missing positions count as non-relevant.
-* The file is written atomically (to `<file>.tmp`, then renamed), so a failed run never destroys an earlier result.
-* **Not in the file, printed on stderr:** the progress messages, the index build time, and a summary (queries, Recall@5, Recall@10, mAP@10, average time, number of queries with fewer than 10 results) for *all* queries, for the *illumination* sequences and for the *viewpoint* sequences. These per-category numbers are the ones used in the experimental study.
-* Query time is measured with `std::chrono::steady_clock` around the single `query()` call, from the moment the query vector exists until the 10 results are returned. Image reading, SIFT, vector construction and index construction are not included.
+### 4.1 Homography metrics
 
-Metrics: `Recall@n = |Top_n ∩ R| / 5`, `AP@10 = (1/5) Σ_j j / r_j` over the relevant images found at ranks `r_1 < … < r_m` in the top 10, `mAP@10` is the mean of `AP@10`. Each query has exactly 5 relevant images (the other five images of its sequence).
+They are computed over the **relevant pairs** (I1, Ij), j = 2 … 6, of every query: 23 · 5 = 115 pairs.
+
+* **Corner error** of a pair: `E = ¼ Σ ||H_est(a_i) − H_gt(a_i)||` over the four corners `(0,0), (w,0), (w,h), (0,h)` of the query image I1 at full resolution, where `H_gt` is `H_1_j` from HPatches.
+* **ValidHomographyRate** = valid pairs / 115. A pair is valid if Ij was among the C candidates, RANSAC succeeded with at least 4 inliers, `H_est` is finite and invertible, and no corner is sent to infinity.
+* **AccurateHomographyRate@t** = valid pairs with `E < t` pixels / 115 (t = 1, 3, 5. Only 5 px is in the file).
+* **MeanCornerErrorPx** = mean of E over the valid pairs only.
+
+A relevant pair that is not in Top-C, a failed RANSAC and an invalid H all count as failures in both rates and never get a corner error (it is never set to 0). Because of this, `ValidHomographyRate` can never exceed "relevant pairs in Top-C / 115", which is the Recall@C of the search method.
 
 ## 5. Files
 
-### `include/` and `src/` (one module = one header + one source)
+### New modules (`include/` + `src/`)
 
 | Module | Description |
 |---|---|
-| `types.hpp` | `Matrix` (dense row-major float matrix used for descriptors, centres, image vectors), `ImageIndex`, `Split`, `Category` |
-| `seed.hpp` | `derive_seed`: mixes a global seed with an index (SplitMix64) |
-| `distance` | squared Euclidean distance `l2_squared` |
-| `dataset` | split file, queries (image 1 of each sequence), HPatches database images (2…6), MIRFlickr files in numeric order, relevant rows of a query |
-| `features` | SIFT extraction through OpenCV (the only file that includes OpenCV), uniform sampling of at most S descriptors, extractor factory (one extractor per worker thread) |
-| `kmeans` | k-means (k-means++ initialisation, Lloyd iterations); used for the vocabulary, the IVF cells and the PQ codebooks |
-| `bow` | `Vocabulary` (centres, encoding of descriptors into a histogram), training of the vocabulary, parallel encoding of images |
-| `binary_io.hpp` | small binary reader/writer with bounds checks, used by the cache |
-| `bow_pipeline` | builds all vectors once (vocabulary, HPatches validation/test, MIRFlickr), keeps them in a cache file, and assembles the database of a query set |
-| `exact` | `ExactIndex`: exhaustive search |
-| `lsh` | `LSHIndex` |
-| `hypercube` | `HypercubeIndex` |
-| `ivfflat` | `IVFFlatIndex` |
-| `ivfpq` | `IVFPQIndex` |
-| `metrics` | Recall@5, Recall@10, AP@10 for one query; means over any set of queries |
-| `args` | command-line parsing and validation |
-| `output` | writes the result file |
-| `main.cpp` | wires everything together: arguments → vectors → database → index → queries → output |
+| `features` (extended) | `extract_features`: SIFT keypoint positions + descriptors + image size (the BoVW `extract` of Part 1 is the same call without positions) |
+| `feature_store` | one binary file per image in `cache/features/` (positions as float, descriptors as uint8), parallel, resumable extraction of the missing images |
+| `search_index` | builds the chosen index and wraps it in one `SearchFn(q, k)`, shared by `./search` and `./verify` |
+| `matching` | 2-NN SIFT matching with Lowe's ratio test |
+| `homography` | `Homography` (3×3, double), projection, reprojection error, degeneracy checks, Hartley normalisation, normalised DLT, inlier evaluation, refit, corner error |
+| `homography.h` | includes `homography.hpp` (the header name used by the assignment) |
+| `ransac` | RANSAC with the adaptive trial limit |
+| `rerank` | verification of one candidate (matching + RANSAC), per-pair seed, reranking by inliers, baseline reranking by matches |
+| `homography_eval` | reads `H_1_j`, evaluates the relevant pairs of a query, valid / accurate rates and mean corner error |
+| `verify_output` | per-query results, summaries (any subset of queries), the output file |
+| `verify_main.cpp` | `./verify`: vectors → database → index → Top-C → features → verification → output |
 
-All five indexes have the same interface: a constructor `(const Matrix& database, Params)` that builds the index, and `query(const float* q, std::size_t max_results)` that returns row indices sorted by (distance, row index). `main` wraps the chosen index in one `std::function`, so the query loop, the timing and the evaluation are the same code for every method.
+`args` was extended with `Program::Verify` (the verification options and the required `-kclusters`). `main.cpp` (`./search`) now uses `search_index` and is otherwise unchanged.
 
 ### `tests/`
 
-One executable per module (`test_<module>.cpp`), each with its own `main`, built and run by `make test` with sanitizers. The BoW and cache tests use a fake extractor, so they need neither images nor OpenCV (`test_features_sift.cpp` is the one that needs OpenCV). The tests compare the fast code against simple reference implementations, check edge cases (empty input, `k > n`, ties, corrupt cache files, bad
-arguments) and check that results do not depend on the number of threads.
+23 test programs, one per module, run by `make test` with sanitizers. The new ones: `test_feature_store`, `test_matching`, `test_homography`, `test_ransac`, `test_rerank`, `test_homography_eval`, `test_verify_output`, `test_verify_args`, `test_search_index`. They check, among others:
 
-### Other files
+* matching against a textbook version with real (square-root) distances on random descriptors, the worst-case float cancellation, ties, `rho` edge cases, candidates with fewer than 2 descriptors, query sizes around the 256-row block
+* DLT recovering known homographies from 4 and from 20 points, degenerate samples (duplicates, collinear points, concave / twisted quads, tiny area), refit with noisy inliers and severe outliers
+* RANSAC on the tutorial example (5 inliers, 2 outliers) for many seeds, `M < 4`, all points collinear, the adaptive limit (the lecture example w = 0.5, w = 0, w = 1, never increasing), fixed T running all trials, reproducibility
+* the reranking order (inliers, then median error, then original rank failed candidates last)
+* the corner error and the rates on hand-made cases, including pairs outside Top-C and invalid estimates
+* the output file format, `NA` values, fewer than C candidates.
+
+### Other new files
 
 | File | Description |
 |---|---|
-| `Makefile` | build, tests and debug build (section 2) |
-| `split.txt` | the training / validation / test split of the 116 HPatches sequences (70 / 23 / 23) |
-| `scripts/tune.sh`, `scripts/experiments.sh` | the tuning and evaluation scripts (section 3.3) |
-| `results/tune_<method>.csv` | every tuning run on the validation set (section 9) |
-| `results/tune_vocab.csv` | the K and S comparison with Exact Search (section 9.2) |
-| `results/repeat.csv`, `results/test.csv` | the repeated validation runs and the final test runs of the chosen settings |
-| `report/report.md` | the report of the experimental study |
-| `report/figures/` | the report's figures and `make_figures.py`, which draws them from `results/test.csv` |
-| `README.md` | this file |
+| `scripts/tune_verify.sh`, `scripts/experiments_verify.sh` | the verification experiments (section 3.2) |
+| `results/verify_<phase>.csv` | every run of the study (section 9) |
+| `report/report2.pdf` | the report of the experimental study |
+| `Part1.md` | the README of Part 1 (`./search`), referenced for the shared options |
 
 ## 6. Data flow
 
 ```
-split.txt ──► dataset: 70 train / 23 validation / 23 test sequences
+ Part 1 pipeline: BoVW vectors (cache) → database (115 HPatches + D MIRFlickr, shuffled) → index
                  │
-   ┌─────────────┴─────────────────────────────┐
-   │ cache/bow_….bin exists and is valid?       │── yes ──► load all vectors
-   └─────────────┬─────────────────────────────┘
+                 ▼
+ for each query: Top-C = index.query(q, C)                        (timed: candidate time)
+                 │
+                 ▼
+ SIFT features of the queries and of every candidate that appears in some Top-C
+   cache/features/<id>.feat exists? ── yes ──► load
                  │ no
                  ▼
- 1. SIFT on the 6 images of every training sequence (420 images), keep ≤ S random descriptors each
- 2. k-means (K centres) on those descriptors                          → vocabulary
- 3. SIFT + encoding of the 6 images of every validation/test sequence → HPatches vectors
- 4. SIFT + encoding of MIRFlickr in numeric order (empty images skipped) → MIRFlickr vectors
- 5. write everything to the cache
+   extract (4 threads, full resolution, grayscale) and store       (not timed)
                  │
                  ▼
- database = images 2…6 of the -set sequences (115 rows) + first D MIRFlickr vectors,
-            rows shuffled with -seed (section 8.3)
- queries  = image 1 of the -set sequences (23 vectors)
+ for each query, for each of its C candidates:                    (timed: verification time,
+     matches = ratio test (q descriptors → candidate descriptors)   one thread)
+     RANSAC(matches) → H, inliers, median error
+   rerank by (inliers ↓, median error ↑, original rank ↑)
                  │
                  ▼
- build the chosen index on the database  (not timed)
-                 │
-                 ▼
- for each query: results = index.query(q, 10)   (timed)
-                 Recall@5, Recall@10, AP@10 against the 5 rows of the query's sequence
+ metrics before / after (and the matches baseline) against the 5 relevant images
+ corner error of every relevant pair against H_1_j
                  │
                  ▼
  output file (section 4) + per-category summary on stderr
 ```
 
-The training images never enter the database or the query set, so the vocabulary is learned on images that are never searched for.
+## 7. Reproducibility and the feature store
 
-## 7. Reproducibility and the vector cache
-
-* Every random choice (descriptor sampling, k-means++ seeding, LSH and Hypercube projections, IVF / PQ k-means) is derived from `-seed`. The same command line gives the same output (apart from the measured times). The descriptor sampling uses a different seed per image (`derive_seed(seed, image_index)`), and results do not depend on the number of threads.
-* Building the vectors (SIFT on ~25,000 images) is by far the slowest step, so it is done once and stored in `cache/bow_K<K>_S<S>_seed<seed>_mir25000_split<hash>.bin`. The file name and the header contain `K`, `S`, `seed`, the number of MIRFlickr images requested and a hash of the split file. A different value of any of them uses (or builds) a different file; `-D`, `-set` and the search method never trigger a rebuild. The cache holds every valid MIRFlickr image in numeric order, and any `D` is a prefix of them.
-* On loading, the cache is checked for the right size and structure, and the HPatches image ids are compared with the current split file. An unusable cache is reported and rebuilt. The file is written to a temporary name and renamed, so an interrupted run leaves no half-written cache. Delete `cache/` to force a rebuild (necessary if the image folders themselves change).
-* The extraction uses 4 worker threads (`config.threads` in `main.cpp`). SIFT on a large HPatches image needs about 1.5 GB, and with one thread per core (28 on our machine) the first run used more than 8 GB and was killed. The thread count does not change the result, only the build time.
+* The BoVW vectors, the database order and the indexes are built exactly as in Part 1, with the same `-seed`, so the "before" ranking of `./verify` is the ranking of `./search` (the first 10 of the C candidates).
+* Each RANSAC run has its own seed, `derive_seed(derive_seed(seed, query), row)`, from the database row of the candidate and not from its rank. So the same (query, candidate) pair gets the same random samples for every C and every search method, and a change of C or of the method never changes the verification of a pair that both runs contain. The same command gives the same output file apart from the times.
+* SIFT features are extracted once per image and stored in `cache/features/hpatches/<sequence>/<j>.feat` and `cache/features/mir/im<n>.feat`. Only the images that appear in some Top-C are extracted, so the first run of a new method / C / D extracts the new candidates and later runs only load files. The files are written atomically, so an interrupted run resumes where it stopped. SIFT descriptors are whole numbers in [0, 255] and are stored as uint8 without loss (saving throws if a value is not). Delete `cache/features/` to force re-extraction.
+* Extraction uses 4 threads (memory, section 1). **Matching and RANSAC run on one thread**, one candidate after the other. The times in the study are single-threaded.
 
 ## 8. Design and algorithmic decisions
 
-### 8.1 Vector representation
+### 8.1 Features
 
-* **SIFT.** OpenCV's SIFT with its default parameters, on the image read as grayscale. Each descriptor has 128 dimensions.
-* **Training set for the vocabulary.** The vocabulary is trained only on the 70 training sequences, all six images of each (420 images). Validation and test images and MIRFlickr are never used for training. If the vocabulary had seen the query and database images, the evaluation would be optimistic, because the visual words would be fitted to exactly the images we search.
-* **Descriptor sampling.** An image can have thousands of descriptors. At most `S` (default 500) are taken from each training image, chosen uniformly at random without replacement (partial Fisher–Yates). That gives at most 420 · 500 = 210,000 points for the k-means, which is enough for K = 256 centres and keeps the clustering fast. Every image is sampled with its own seed `derive_seed(seed, i)`, so two images with the same number of descriptors do not get the same row positions, and the result does not depend on which thread handled which image.
-* **Encoding.** Every descriptor of an image (not just a sample) is assigned to its nearest centre; on a tie the centre with the smaller index wins. The vector is the histogram `h / n_I`, where `n_I` is the number of descriptors of the image, so every vector sums to 1. Without this normalisation a textured image with many descriptors would be far from a smooth image of the same scene only because it has more keypoints; dividing by `n_I` compares the *distribution* of visual words, which is what the two images share.
-* **Images with no descriptors.** A vector `h / 0` is undefined. In MIRFlickr used for development 15 images had no SIFT descriptors; they are skipped and the next image in numeric order takes their place, so `D` always means "the first D *valid* images". Only 24,985 valid images exist, so `-D 25000` is run with D = 24,985 and a warning (section 3.1). All HPatches images have descriptors; if a validation or test HPatches image had none, the build would stop with the error `no SIFT descriptors in <image>` instead of skipping it, because a query or relevant image cannot be left out without changing the ground truth.
+* OpenCV SIFT with default parameters on the grayscale image at **full resolution**. The images are not resized, so keypoint coordinates are in the pixel frame of the HPatches ground truth and the corner error needs no rescaling.
+* The descriptors are the same ones that build the BoVW vectors. The store adds the keypoint positions and the image size.
 
-### 8.2 k-means
+### 8.2 Matching (Lowe's ratio test)
 
-One implementation (`kmeans_fit`) is shared by the vocabulary, the IVF coarse clusters and the PQ codebooks.
+* For every query descriptor, the nearest and second nearest candidate descriptors by Euclidean distance are found, and the match (p_i, p'_j1) is kept if `d1 < ρ · d2`. The test is done on squared distances (`D1 < ρ² D2`), which is the same test without square roots.
+* Brute force, exact. The squared distances use `||q||² + ||b||² − 2 q·b`, with all dot products of a block of 256 query descriptors against the candidate computed as one matrix product (Eigen, float). Because SIFT values are integers ≤ 255, every dot product is an integer below 128 · 255² < 2²⁴ and is exact in float. The sum is formed in double. The distances are therefore identical to the direct loop (checked by a test), and the matches do not depend on the vectorisation. This is 2.3-2.5× faster with `-march=native` (section 2).
+* `d1 = d2` is ambiguous and rejected (strict `<`), among equal nearest distances the lowest index wins. A candidate with fewer than 2 descriptors gives no matches.
+* Only the query → candidate direction is used (no mutual / cross check), as in the assignment.
 
-* **Initialisation: k-means++.** The first centre is a random point; each next centre is a point chosen with probability proportional to its squared distance from the nearest centre chosen so far. This spreads the initial centres out and gives better and more stable clusterings than random initialisation.
-* **Lloyd iterations.** Assignment step and update step (centre = mean of its points, summed in `double` to avoid rounding errors with hundreds of thousands of points). At most 25 iterations for the vocabulary and 15 for the IVF / PQ clusterings; the loop stops early when fewer than 0.01 % of the points change cluster, because after that the centres barely move.
-* **Empty clusters.** If a cluster loses all its points, it takes the point that is farthest from its own centre among clusters with more than one member. That point is the one worst served by the current centres, so moving a centre to it reduces the error the most, and we never empty another cluster by doing so. The alternative (leaving the centre where it is) would waste one of the K centres.
-* **Labels.** After the last iteration all points are assigned again against the final centres, so the returned (centres, labels) pair is consistent. IVFFlat and IVFPQ use these labels directly to fill their inverted lists.
+### 8.3 RANSAC
 
-### 8.3 Database, queries and ground truth
+* **Sample:** 4 distinct matches, uniformly at random (`mt19937_64` with rejection sampling, so there is no modulo bias).
+* **Degenerate samples are rejected before the DLT**, in *either* image: duplicate points, three (nearly) collinear points (`|(b−a)×(c−a)| / L² < 10⁻⁴`, L the longest side), a quad that changes orientation between the two images (a point on different sides of a line through two others: no homography can map it), and a quad area below 1 px². A rejected sample still counts as a trial.
+* **Model:** normalised DLT. Each point set is moved to its centroid and scaled so that the mean distance is √2 (Hartley), the 2n × 9 system is solved by SVD (smallest right singular vector), and H = T₂⁻¹ H_n T₁. A solution is rejected if the 8th singular value is ≈ 0 (rank < 8), H is not finite, or H is not numerically invertible (`|det| / ||H||³_F < 10⁻¹²` or condition number > 10¹⁰).
+* **Inliers:** `e_i = ||p'_i − H(p_i)|| < τ` over all M matches. A point whose projection has a denominator ≈ 0 is never an inlier.
+* **Best hypothesis:** more inliers. On a tie, smaller median inlier error.
+* **Adaptive limit (`-adaptive 1`):** after every improvement, with `w = |I_best| / M`, `T = min(T, ⌈log(1−p) / log(1−w⁴)⌉)`, computed with `log1p` so it stays accurate for small w. w = 0 keeps the limit, w = 1 stops at once. `-T` is the upper bound in both modes.
+* **Refit:** DLT on all m inliers of the best hypothesis (new normalisation from those points), then the final inliers and their median error are evaluated again over **all** M matches. If the refit is not a valid homography, or it has fewer than 4 inliers, the best minimal-sample hypothesis and its inliers are kept instead of failing the candidate.
+* **Failure:** fewer than 4 matches, no valid hypothesis in T trials, or fewer than 4 inliers: the candidate gets 0 inliers and median error `NA`.
 
-* Query = image 1 of each sequence of the chosen set (23 queries).
-* Database = images 2…6 of the same set's sequences (23 · 5 = 115 images) and the first D valid MIRFlickr images. The rows are then put in a random order with `-seed` (`shuffle_database`), and the image ids move with them. Without the shuffle the 115 relevant images would be rows 0–114, ahead of every distractor, and a method that stops after a fixed number of candidates (the Hypercube's `M`) would always meet them first (section 10.2). Methods that look at every candidate they collect (Exact, LSH, IVFFlat, IVFPQ) give the same results in any order.
-* The relevant images of a query are the five database rows of its own sequence. MIRFlickr images are never relevant; they are distractors that make the search harder as D grows.
-* Training images are never in the database, and the validation and test sets are completely separate: parameters are chosen on validation and reported on test (section 9).
-* Sequences whose name starts with `i_` change the illumination and those starting with `v_` change the viewpoint; the stderr summary reports the two categories separately.
+### 8.4 Reranking
 
-### 8.4 Exact search
+* Order: more inliers first, on a tie the smaller median error, then the original retrieval rank. Failed candidates count as 0 inliers and lose every median-error tie. The ranking is deterministic.
+* Only the C candidates are reordered, an image outside Top-C can never enter the final top 10. The "before" Recall@C is therefore the upper bound of the "after" metrics.
+* **Baseline: rerank by matches.** The same candidates ordered only by the number of ratio-test matches. It is computed in the same run (no extra matching) and shown on stderr and in the CSV, to show how much the geometric check adds over counting matches.
+* MIRFlickr distractors can also get a few inliers (repeated texture, random agreement). They are not filtered by a minimum inlier count. At realistic values of τ they have far fewer inliers than a true pair, so they fall below the relevant images.
 
-* Squared Euclidean distance: it gives the same ranking as the Euclidean distance and saves the square root.
-* A bounded max-heap holds the best 10 (distance, row) pairs seen so far; a new point replaces the top only if it is better. This is O(n log 10) instead of sorting all n distances.
-* Ties are broken by the smaller row index, so the output is deterministic. All other methods sort their candidates the same way.
-* Exact gives the best mAP any method can reach with these vectors, and its query time is the time the approximate methods must beat.
+### 8.5 Evaluation
 
-```
-query(q):
-    heap = empty max-heap of (dist, row)
-    for each row i of the database:
-        d = ||x_i - q||²
-        if |heap| < 10: push (d, i)
-        else if (d, i) < top(heap): pop, push (d, i)
-    return heap contents sorted by (d, i)
-```
+* Only relevant pairs get a corner error, because only they have a ground truth. The query corners are taken from the stored image size of I1.
+* Failures (not in Top-C, RANSAC failed, invalid H) are counted in the denominator of both rates and never as 0 px, so the mean corner error is not hidden by failures and the rates are comparable between methods.
+* The per-category summary (illumination `i_*`, viewpoint `v_*`) uses the same code on the subset of queries.
 
-### 8.5 LSH
+### 8.6 Other decisions
 
-* **Hash functions.** Each of the `L` tables has `k` functions `h(p) = ⌊(v·p + t) / w⌋`, with `v ~ N(0, 1)^K` and `t ~ U[0, w)`. Points that are close have a high probability of falling in the same window of length `w` on the random line `v`.
-* **Combining the k values.** The `k` integers are combined into one 64-bit key, `key = key · 31 + h_i`, and each table is an `std::unordered_map<key, list of rows>`. The lecture uses `ID = Σ r_i h_i mod M` and then `ID mod TableSize`; here the 64-bit key plays the role of the ID, and the hash map compares the full key, so only points with the same key end up in the same bucket. That is the lecture's "compare the IDs" refinement, without having to choose `M` and the table size by hand.
-* **Query.** The union of the query's `L` buckets (duplicates removed) is the candidate set; exact distances are computed only for the candidates, and they are sorted by (distance, row). There is no cap on the number of candidates.
-* **Fewer than 10 candidates.** If the buckets hold fewer than 10 images, fewer than 10 results are returned; the missing ranks are written as `-` and count as non-relevant. This is reported in the stderr summary.
-* **Trade-offs.** Larger `w` makes buckets larger (more candidates: better recall, slower queries). Larger `k` makes the key more selective (smaller buckets: faster, lower recall). Larger `L` gives a near neighbour more chances to share a bucket with the query (better recall, more memory and time). The vectors sum to 1 and their coordinates are small, so useful values of `w` are small too.
-
-```
-build:  for t in 1..L: draw v_t1..v_tk ~ N(0,1)^K, t_t1..t_tk ~ U[0,w)
-        for each row i: for t in 1..L: table_t[g_t(x_i)].append(i)
-g_t(p): key = 0; for j in 1..k: key = key·31 + ⌊(v_tj·p + t_tj)/w⌋; return key
-query(q):
-    C = ∪_t table_t[g_t(q)]
-    return the 10 rows of C with the smallest ||x - q||², ties by row
-```
-
-### 8.6 Hypercube
-
-* **Projection to the cube.** `kproj` functions `h_i` as in LSH. Each `f_i` maps the integer `h_i(p)` to a bit. `f_i(h)` is the lowest bit of `derive_seed(seed ⊕ i, h)`: a fixed pseudo-random function of (seed, i, h). This is equivalent to flipping a fair coin the first time a value is seen and remembering it, but it needs no table, it gives the same bit to values that never appeared while building, and a query cannot change the index. (An earlier version remembered the coin flips in a mutable map; then the result of a query depended on which queries had run before it.)
-* **Buckets.** A point goes to the vertex formed by its `kproj` bits. The index allocates all `2^kproj` buckets up front, even the empty ones: at `kproj = 24` that is 16.7 M empty lists (about 400 MB), and an earlier limit of 30 meant an allocation of about 26 GB. This is why `kproj` is limited to 24; with 25,100 points almost all vertices are empty long before that, so a larger value has no use.
-* **Query.** Probe the query's own vertex, then all vertices at Hamming distance 1, then 2, …, until `probes` vertices were visited, and stop as soon as `M` distinct candidates have been collected. Exact distances on the candidates, sorted by (distance, row).
-* **Trade-offs.** Larger `kproj` makes each vertex smaller (faster, but nearby points are split across neighbouring vertices, so more `probes` are needed). `M` and `probes` are the two stop conditions: whichever is reached first ends the search.
-
-```
-build:  draw v_1..v_kproj, t_1..t_kproj
-        for each row i: bucket[vertex(x_i)].append(i)
-vertex(p): bits b_i = f_i(⌊(v_i·p + t_i)/w⌋), i = 1..kproj
-query(q):
-    V = vertex(q), then vertices at Hamming distance 1, 2, ... (at most `probes` vertices)
-    C = rows in those buckets, in that order, until |C| = M
-    return the 10 rows of C with the smallest ||x - q||², ties by row
-```
-
-### 8.7 IVFFlat
-
-* **Build.** k-means on all `n` database vectors gives `kclusters` centroids; each vector is stored in the inverted list of its centroid (the labels returned by k-means). Default `kclusters = ⌈√n⌉` (159 for n = 25,100), which balances the cost of comparing with all centroids against the cost of scanning lists.
-* **Query.** Rank the centroids by distance to the query (ties by centroid index), scan the lists of the `nprobe` nearest centroids, compute exact distances, sort by (distance, row).
-* **Trade-off.** Larger `nprobe` scans more lists (better recall, slower). With `nprobe = kclusters` every list is scanned and the result is exactly the result of Exact Search; we used this as a correctness check. On the validation set with D = 24,985, IVFFlat with `-nprobe 159` (all 159 lists) returns the same 10 results as Exact Search for every query (mAP@10 0.7457 for both).
-
-```
-build:  (C, labels) = kmeans(database, kclusters); list[labels[i]].append(i)
-query(q):
-    P = the nprobe centroids nearest to q
-    return the 10 rows of ∪_{c∈P} list[c] with the smallest ||x - q||², ties by row
-```
-
-### 8.8 IVFPQ
-
-* **Coarse quantiser.** k-means as in IVFFlat.
-* **Product quantiser.** For every vector the residual `r = x − c(x)` with respect to its coarse centroid is split into `M` sub-vectors of `K/M` coordinates. Each sub-space gets its own k-means with `2^nbits` centroids (at most `n`), trained on the residuals of all vectors; codebook `s` uses the seed `seed + 13·s + 7`, so the sub-spaces get different initialisations from the one `-seed`. A vector is stored only as `M` codes (the indices of its nearest sub-centroids), in one flat array per inverted list: 8-bit codes if `nbits ≤ 8`, 16-bit otherwise. With the defaults a vector takes 16 bytes instead of 256 · 4 = 1024.
-* **Why residuals.** The residuals of all lists are centred around 0 and have a much smaller spread than the vectors themselves, so one set of codebooks fits every list and the quantisation error is smaller.
-* **Query (asymmetric distance computation).** For each of the `nprobe` nearest coarse centroids `c`: compute the query residual `q − c`, fill an `M × 2^nbits` lookup table with the squared distances of each query sub-vector to each sub-centroid, and then the distance to every stored vector is the sum of `M` table entries. Only the database vectors are quantised (asymmetric), not the query.
-* **No re-ranking.** The distances are approximate and the results are sorted by them (ties by row). The index has a `rerank` option that recomputes exact distances; the command-line program does not use it, so that IVFPQ is measured as the compressed method it is meant to be.
-* **Why `K` must be divisible by `M`.** So that all sub-vectors have the same length `K/M` and the code of every sub-space means the same amount of the vector. `-M` is checked against `-vocab` when the arguments are parsed.
-* **Trade-offs.** Larger `M` or `nbits` makes the quantisation finer (better ranking, larger codes, larger lookup table and longer training: `2^nbits` centroids per sub-space). `nprobe` behaves as in IVFFlat.
-
-```
-build:  (C, labels) = kmeans(database, kclusters)
-        r_i = x_i - C[labels[i]]
-        for s in 1..M: (B_s, code_s) = kmeans(r_i[sub-space s] for all i, 2^nbits)
-        list[labels[i]].append(i, code_1(i) … code_M(i))
-query(q):
-    for each of the nprobe centroids c nearest to q:
-        LUT[s][j] = ||(q - c)[s] - B_s[j]||²
-        for each (i, codes) in list[c]: d_i = Σ_s LUT[s][codes[s]]
-    return the 10 rows with the smallest d_i, ties by row
-```
-
-### 8.9 Other decisions
-
-* **Indexes keep a pointer to the database instead of a copy.** The database (25,100 × 256 floats ≈ 25 MB) is built once in `main` and shared. Each index stores a `const Matrix*`, and the constructor that takes a temporary `Matrix&&` is deleted, so the compiler rejects code that would leave the index pointing to a destroyed matrix.
-* **Determinism.** Everything random comes from `-seed`: the descriptor sampling (a per-image seed), the k-means initialisations, the LSH and Hypercube projections, and the database shuffle. The Hypercube bits are a pure function of (seed, i, h), so a query never changes the index. Ties in distance are broken by row index in every method (and by centroid index when IVFFlat / IVFPQ rank their centroids). The same command gives the same output file apart from the times; we checked this by running every chosen setting three times (identical metrics) and comparing output files of repeated runs.
-* **Timing.** Only the `query()` call is timed (section 4), so the times compare the search methods and not the shared work of reading images and building vectors.
-* **Cache.** Section 7. The expensive part (SIFT on ~25,000 images) is done once; every experiment after that only loads a file.
-* **Output.** `Rank-k: -` for missing ranks; atomic writes for the output and cache files.
+* `./search` and `./verify` share one `make_search` (`search_index`), so the Top-C of `./verify` comes from exactly the same index code as the Top-10 of `./search`.
+* `-kclusters` is required for IVF in `./verify` because the Part 1 default (⌈√n⌉) was not the tuned value and would silently give a different index.
+* Features are extracted before the timed loop, so the verification time measures matching + RANSAC and not disk I/O or SIFT.
 
 ## 9. Experiments
 
-The full study, with every table, the figures and the discussion, is in [`report/report.md`](report/report.md). This section summarises how it was run and the main numbers.
+The full study is in the report (`report/report2.pdf`). This section summarises how it was run.
 
 ### 9.1 Protocol
 
-1. **Vectors first:** K and S were compared with Exact Search only on validation (each value builds new vectors, 8–15 minutes), with `VOCAB=<K> OUT=results/tune_vocab.csv scripts/tune.sh exact "-S <S>"`. K = 256, S = 500 was best (section 9.2); everything after uses these vectors.
-2. **Tuning** on the **validation** set with D = 25000 (24,985), the hardest database, with `scripts/experiments.sh <method>` (section 3.3). Every grid was run at least twice; the metrics were identical in every repetition, only the times varied.
-3. **Selection rule:** for each method, the setting with the highest mAP@10 that is still clearly faster than Exact Search (Exact: mAP@10 0.746). A setting that matches Exact but is slower than it is of no use. The selection looks at the `avg_ms` column (time per query).
-4. **Timing:** the five chosen settings were run three times one after the other (`repeat`), so their times are compared under the same machine load.
-5. **Test:** the chosen settings were run once on the **test** set for D = 1000, 5000, 10000 and 25000 (`test`). Nothing was changed after the test results were seen.
+1. Retrieval parameters (K = 256, S = 500 and the five method settings) are those chosen in the first part and are not re-tuned.
+2. **Tuning on validation**, D = 25000 (24,985 valid images), seed 1, one parameter group at a time, the others fixed: ρ (Exact, C = 50, τ = 3), then τ, then T / adaptive, then C for all five methods.
+3. **Selection rule:** mAP@10 after reranking and homography accuracy (accurate @ 5 px and mean corner error) are judged together, since the task evaluates both the ranking and the homographies. A small loss in mAP (about one rank position in one query) is accepted for clearly better homographies. Among settings that are equal on both, the one with the lower verification time is chosen.
+4. **Test:** the chosen values once on the test set for D = 1000, 5000, 10000, 25000, and C ∈ {20, 50, 100} at D = 25000. Nothing was changed after the test results were seen.
 
-Machine: Intel Core i7-14700HX, 16 GB RAM, Ubuntu 24.04, g++ 13.3 (`-O2`), OpenCV 4.6. Queries run on one thread; seed 1 everywhere.
+Machine: Intel Core i7-14700HX, 16 GB RAM, Ubuntu 24.04, g++ 13.3 (`-O2`, `-march=native` for matching), OpenCV 4.6. Matching and RANSAC on one thread. Times vary with machine load between phases, so they were compared only within one phase.
 
 ### 9.2 Chosen values
 
-| Parameter | Value | Notes |
+| Parameter | Value | Validation evidence (Exact, C = 50, D = 24,985) |
 |---|---|---|
-| `K` (`-vocab`) | 256 | Exact Search with K = 128 / 256 / 512 (S = 500): mAP@10 0.712 / 0.746 / 0.739; K = 512 is 2.3× slower |
-| `S` | 500 | Exact Search with S = 200 / 500 / 1000 (K = 256): mAP@10 0.730 / 0.746 / 0.733 |
-| LSH `k`, `L`, `w` | 8, 20, 0.1 | grid `k` 2–8, `L` 5–20, `w` 0.05–0.3 |
-| Hypercube `kproj`, `w`, `M`, `probes` | 14, 0.1, 5000, 1000 | grid `kproj` 10–16, `w` 0.03–0.15, (`M`, `probes`) from (1000, 100) to (20000, 5000), on the shuffled database |
-| IVFFlat `kclusters`, `nprobe` | 1000, 20 | grid `kclusters` 50–1000, `nprobe` 1–40 |
-| IVFPQ `kclusters`, `nprobe`, `M`, `nbits` | 1000, 20, 128, 6 | coarse part from IVFFlat; grid `M` 8–128, `nbits` 4–10 |
+| ρ | 0.7 | mAP@10 0.833 (ρ = 0.6: 0.844 but mean corner error 31.6 px, ρ = 0.9: 0.785) |
+| τ | 10 px | mAP tied for τ = 1 … 12 (0.830-0.836), accurate @ 5 px rises to 0.704 at τ = 10 and drops at 12 |
+| T, adaptive | 2000, 1 | T ≤ 500 leaves large corner errors (13-45 px), adaptive gives identical results with T = 2000 and 5000, so it always stops before 2000 |
+| C | 50 | 20 → 50: +0.028 mAP for Exact, 50 → 100: +0.009 for 60 % more verification time |
+| p | 0.99 | fixed |
 
-### 9.3 Validation, chosen settings (D = 24,985, mean of 3 runs)
+### 9.3 Validation, C phase (after mAP@10, D = 24,985)
 
-| Method | mAP@10 | R@10 | ms / query | vs Exact |
+| Method | before | C = 20 | C = 50 | C = 100 |
 |---|---|---|---|---|
-| Exact | 0.746 | 0.765 | 3.73 | 1.0× |
-| LSH | 0.607 | 0.635 | 0.54 | 6.9× faster |
-| Hypercube | 0.561 | 0.591 | 1.34 | 2.8× faster |
-| IVFFlat | 0.732 | 0.748 | 1.04 | 3.6× faster |
-| IVFPQ | 0.735 | 0.757 | 0.92 | 4.1× faster |
+| Exact | 0.746 | 0.803 | 0.831 | 0.840 |
+| LSH | 0.607 | 0.632 | 0.665 | 0.664 |
+| Hypercube | 0.561 | 0.591 | 0.609 | 0.617 |
+| IVFFlat | 0.732 | 0.781 | 0.796 | 0.814 |
+| IVFPQ | 0.735 | 0.763 | 0.791 | 0.806 |
 
-### 9.4 Test set (mAP@10 / ms per query)
+Verification time per query (Exact): 1.8 s / 3.2 s / 5.1 s for C = 20 / 50 / 100.
+
+### 9.4 Test set
+
+mAP@10 before → after reranking, C = 50:
 
 | D | Exact | LSH | Hypercube | IVFFlat | IVFPQ |
 |---|---|---|---|---|---|
-| 1,000 | 0.758 / 0.15 | 0.580 / 0.03 | 0.733 / 0.18 | 0.758 / 0.18 | 0.758 / 0.51 |
-| 5,000 | 0.725 / 0.70 | 0.568 / 0.09 | 0.705 / 0.81 | 0.717 / 0.34 | 0.714 / 0.59 |
-| 10,000 | 0.720 / 1.32 | 0.568 / 0.17 | 0.651 / 1.14 | 0.723 / 0.58 | 0.715 / 0.71 |
-| 24,985 | 0.698 / 3.52 | 0.563 / 0.38 | 0.503 / 1.33 | 0.698 / 0.99 | 0.698 / 0.90 |
+| 1,000 | 0.758 → 0.900 | 0.580 → 0.644 | 0.733 → 0.835 | 0.758 → 0.887 | 0.758 → 0.887 |
+| 5,000 | 0.725 → 0.840 | 0.568 → 0.635 | 0.705 → 0.800 | 0.717 → 0.828 | 0.714 → 0.817 |
+| 10,000 | 0.720 → 0.819 | 0.568 → 0.635 | 0.651 → 0.713 | 0.723 → 0.819 | 0.715 → 0.819 |
+| 24,985 | 0.698 → 0.800 | 0.563 → 0.617 | 0.503 → 0.531 | 0.698 → 0.800 | 0.698 → 0.800 |
 
-* **IVFFlat and IVFPQ** follow Exact at every D and are 3.5× / 3.9× faster at D = 24,985; IVFPQ also stores a vector in 128 bytes instead of 1,024. At D = 1000 they are not faster than Exact: with `kclusters` tuned for 25k there is about one image per list.
-* **LSH** is the fastest at every D, and its mAP barely depends on D, but it is about 0.13 below Exact.
-* **Hypercube** drops from 0.733 to 0.503 as D grows, because its candidate limit `M = 5000` is fixed.
-* Viewpoint queries are easier than illumination queries for every method (e.g. Exact at D = 24,985: 0.720 against 0.675). Recall@5/10, the per-category numbers and the index build times are in the report.
+D = 24,985, C = 50, per method:
+
+| Method | relevant pairs in Top-C | valid | accurate 1 / 3 / 5 px | candidate ms | verification ms |
+|---|---|---|---|---|---|
+| Exact | 93 / 115 | 0.809 | 0.478 / 0.704 / 0.730 | 3.42 | 3,982 |
+| LSH | 71 / 115 | 0.617 | 0.400 / 0.557 / 0.583 | 0.41 | 3,571 |
+| Hypercube | 63 / 115 | 0.539 | 0.313 / 0.461 / 0.478 | 1.44 | 3,157 |
+| IVFFlat | 93 / 115 | 0.809 | 0.478 / 0.704 / 0.730 | 0.99 | 3,833 |
+| IVFPQ | 93 / 115 | 0.809 | 0.478 / 0.704 / 0.730 | 0.88 | 3,811 |
+
+C trade-off on test, D = 24,985 (after mAP@10, Exact verification time):
+
+| C | Exact | LSH | Hypercube | IVFFlat | IVFPQ | Exact verification ms |
+|---|---|---|---|---|---|---|
+| 20 | 0.795 | 0.617 | 0.535 | 0.795 | 0.795 | 2,301 |
+| 50 | 0.800 | 0.617 | 0.531 | 0.800 | 0.800 | 3,982 |
+| 100 | 0.817 | 0.626 | 0.548 | 0.817 | 0.817 | 6,226 |
+
+Main observations:
+
+* **Verification raises mAP@10 by about 0.10-0.14 for Exact, IVFFlat and IVFPQ at every D** (0.698 → 0.800 at D = 24,985, 0.758 → 0.900 at D = 1000), on test as on validation (+0.085).
+* **The after-reranking mAP is bounded by retrieval.** When a relevant image is in Top-C it is almost always moved into the top 10 (after mAP ≈ valid rate). Every illumination pair in Top-C gets a valid homography. At C = 100 (Exact, D = 24,985), all 18 relevant pairs missing from the results are retrieval misses (both categories), and only one relevant pair in Top-100 fails RANSAC (`v_there/5`, 7 matches). LSH and Hypercube gain little because their Top-C rarely contains the relevant images. Hypercube also loses recall as D grows (fixed `M`, as in Part 1).
+* **After verification the approximate methods equal Exact.** At D ≥ 10,000 IVFFlat and IVFPQ have the same relevant pairs in Top-50 as Exact and give identical after-reranking metrics. Their retrieval is 3.5-4× faster, but verification takes about 1,000× longer than retrieval, so the total time per query differs by only ~4 %.
+* **Verification time per query falls as D grows** (Exact, C = 50: 5.7 s at D = 1000, 4.0 s at D = 24,985). At small D more of the 50 candidates are HPatches images, which are large and have many keypoints. MIRFlickr images are small. Viewpoint queries cost about 5× more than illumination queries for the same reason.
+* **Reranking by matches is almost as good as by inliers for retrieval** (test, D = 24,985, C = 50: 0.800 both, all test runs: inliers higher by at most 0.011, validation C phase: inliers higher by at most 0.026, LSH C = 100, and by at most 0.006 for Exact). The distractors are unrelated scenes and already get few ratio-test matches. RANSAC's contribution is mostly the homography itself.
+* **Illumination vs viewpoint.** Illumination pairs are almost always exact (mean corner error 0.5-1.2 px, accurate @ 5 px equals the valid rate at D ≥ 10,000 and is one pair lower at D = 1000 and 5000), viewpoint pairs are harder (accurate @ 5 px 0.67 vs 0.80 at D = 24,985).
+* **The mean corner error is dominated by one sequence.** For Exact, IVFFlat, IVFPQ and Hypercube it varies from 9 to 70 px between runs (LSH: 1.8-2.2 px), while the accurate rates barely move. With a diagnostic build that prints every relevant pair (Exact, test, D = 24,985, C = 100): of the 96 valid pairs, 94 have at least 18 inliers (all but three at least 59), and two, `v_there/3` and `v_there/4`, have only 6 inliers out of 12-13 matches and corner errors of 659 and 3,231 px. They count as valid (≥ 4 inliers, invertible H) but are wrong homographies fitted to a handful of matches. Without `v_there` the mean is 2.2 px, the median over all valid pairs is 0.76 px. Runs differ in mean corner error mainly by whether these pairs enter Top-C. A minimum inlier count for a "valid" estimate would remove them, but it was not tuned on validation and is not applied.
+* **C:** on test, 50 → 100 adds +0.017 (more than on validation, +0.009) for 56 % more verification time, C = 20 → 50 adds only +0.005. The choice C = 50 was made on validation and kept.
 
 ## 10. Use of AI tools
 
-AI was used to debug the code, write the scripts used for automating the tuning and create the images shown in the report.
+AI (Claude) was used to review the code against the assignment, to speed up matching and to write the experiment scripts.
 
-### 10.2 Debugging and review steps with AI
+### 10.1 Review and changes made with AI
 
-* **Out of memory on the first run.** The vector build used one thread per core (28); SIFT on the large HPatches images needs about 1.5 GB each, so the build used more than 8 GB and VS Code was killed. Fixed by setting 4 threads in `main.cpp` (section 7).
-* **`-kproj` limit.** The limit was 30, which allows an allocation of about 26 GB for the hypercube buckets; lowered to 24 (section 8.6).
-* **`-D 25000` impossible.** The cache build reported 15 MIRFlickr images without SIFT descriptors, so only 24,985 vectors exist. `main` uses D = 24,985 and prints a warning (section 3.1).
-* **Hypercube results depended on the query order.** The bits `f_i(h)` were coin flips remembered in a mutable map, so each query could add entries that changed later queries. Shown with a test that ran the same queries on two identical indexes with different query histories (38 of 50 results differed); fixed with the pure function of section 8.6 (0 of 50 differ).
-* **Arbitrary order of equal distances.** LSH, Hypercube and IVFFlat sorted by distance only. Found when a test with three identical points started failing after the Hypercube fix; fixed by breaking ties by row index in every method.
-* **Duplicated k-means.** IVFFlat and IVFPQ had their own copies of k-means without empty-cluster handling; replaced by the shared `kmeans_fit`. Checked by comparing IVFFlat with `nprobe = kclusters` against Exact Search (identical output).
-* **IVFPQ 16-bit codes not tested.** The codebook size is limited to the number of points, so a test with 4 points never reached the 16-bit path; a test with 400 points and `k_sub = 300` was added.
-* **Dangling pointer risk.** Indexes store a pointer to the database; the rvalue constructors were deleted.
-* **Hypercube looked better than Exact Search during tuning.** The first Hypercube grid gave settings with a higher mAP@10 than Exact (e.g. `-kproj 6 -w 0.2 -M 200 -probes 5`: 0.775 against 0.746, R@10 0.826 against 0.765) while examining only 200 of 25,100 images, which should not be possible. We checked it by building the same index on the database rows in reverse order (a temporary copy of `main.cpp`):
+* **Code review against the assignment.** The verification pipeline (matching, DLT, RANSAC, refit, reranking, corner error, output format, argument checks) was reviewed against the assignment text. No correctness bugs were found.
+* **Matching was the bottleneck.** Profiling showed that almost all verification time is matching (~13k × 13k descriptors per pair for large HPatches images). Compiling `matching.cpp` with `-march=native` made it 2.3-2.5× faster. The output files of a full validation run were identical with and without the flag (section 8.2 explains why the result cannot change).
+* **Make variable override.** The first version added `-march=native` with a target-specific `MODE +=`. `make test` passes `MODE` on the command line, which overrides target-specific appends, so the flag is silently dropped in the test build. Kept as is, since the tests do not need the flag, section 2 says it applies to the optimised build only.
+* **Experiment scripts.** `tune_verify.sh` and `experiments_verify.sh` were written with AI, following `tune.sh` / `experiments.sh` of Part 1. A bug in the first version (`sed` back-reference `\10` is `\1` followed by `0`) was found on the first run and fixed by extracting that field with a separate `sed`.
 
-  | `-kproj 6 -w 0.2` | original order | rows reversed |
-  |---|---|---|
-  | `-M 100 -probes 3` | 0.766 | 0.000 |
-  | `-M 500 -probes 10` | 0.768 | 0.000 |
-  | no `M` limit | 0.746 | 0.746 |
+* **Unstable mean corner error on test.** The mean corner error changed from 9 to 70 px between test runs (Exact, IVF, Hypercube) with similar accurate rates. A temporary copy of `verify_main.cpp` (not part of the repository) printed matches, inliers and corner error of every relevant pair, and showed that two `v_there` pairs with 6 inliers cause it (section 9.4).
 
-  Cause: with `w = 0.2` almost every image falls on the same vertex; buckets are filled in row order, and the 115 relevant HPatches images were rows 0–114, ahead of all distractors, so the first `M` candidates always contained them. Fixed by shuffling the database rows with the seed (`shuffle_database`, section 8.3), with tests that every row keeps its image id and that `relevant_rows` still finds the same five images. After the fix Exact and LSH gave the same output as before, the reversed-order test gave similar (low) numbers in both orders, and the whole Hypercube tuning was run again on a new grid (smaller `w`, larger `M` and `probes`), because all earlier Hypercube results were invalid.
+### 10.2 How the AI output was checked
 
-### 10.3 How the AI output was checked
-
-* Every change was built with `-Wall -Wextra -Wpedantic`; the build has no warnings.
-* `make test` (14 test programs, AddressSanitizer + UBSan) was run after each change; all pass.
-* Full runs on the validation set with the real data were compared before and after each fix. Exact Search gives mAP@10 0.7457 on validation with D = 24,985, the same as a separate exact-search check written before `main` existed.
-* IVFFlat with every list probed gives exactly the Exact Search results (section 8.7).
-* Running the same LSH or Hypercube command twice gives identical output files apart from the times.
+* `make test` (23 programs, AddressSanitizer + UBSan) after every change, all pass. The build has no warnings.
+* The output file of a full validation run was compared byte for byte (apart from times) before and after the `-march=native` change.
+* The CSV rows of `tune_verify.sh` were compared with the stderr summary of the same runs.
+* The "before" metrics of `./verify` equal those of `./search` with the same parameters (Exact, validation, D = 24,985: mAP@10 0.7457).
 
 ## 11. Notes
 
-* If an approximate method finds fewer than 10 candidates, the remaining positions count as non-relevant, and the number of such queries is reported (stderr summary).
-* Small timing differences between runs are normal: a validation or test set has only 23 queries, and the times depend on the load of the machine.
-* `build/`, `cache/`, `results/runs/`, the `search` and `search_debug` binaries, the datasets (`hpatches-sequences-release`, `mirflickr`) and the scratch output files `out.txt` / `output.txt` are not part of the repository (`.gitignore`). The result CSVs in `results/` are kept, because the report's numbers come from them.
+* `ValidHomographyRate` is bounded by Recall@C of the search method, a low rate for LSH / Hypercube is a retrieval failure, not a RANSAC failure. The stderr line "in Top-C" shows how many of the 115 relevant pairs reached verification.
+* `build/`, `cache/` (including `cache/features/`), `results/runs/`, `results/runs_verify/`, the binaries and the datasets are not part of the repository (`.gitignore`). The result CSVs in `results/` are kept, because the report's numbers come from them.
