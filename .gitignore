@@ -76,4 +76,5 @@ verify_debug
 out.txt
 output.txt
 results/runs
+results/runs_verify
 3rdparty/
