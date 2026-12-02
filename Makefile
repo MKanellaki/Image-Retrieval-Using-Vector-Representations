@@ -78,3 +78,7 @@ clean:
 	rm -rf build $(TARGET) $(VERIFY) search_debug verify_debug
 
 -include $(OBJS:.o=.d)
+
+# AVX2/FMA for the descriptor GEMM in matching only; still single-threaded.
+# Matches are unchanged: SIFT values are integers, so every dot product is exact.
+$(BUILD)/matching.o: MODE += -march=native
